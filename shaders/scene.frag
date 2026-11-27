@@ -3,6 +3,7 @@
 layout(location = 0) in vec3 in_world_position;
 layout(location = 1) in vec3 in_world_normal;
 layout(location = 2) in vec3 in_color;
+layout(location = 3) in vec2 in_uv;
 
 layout(location = 0) out vec4 out_color;
 
@@ -44,6 +45,44 @@ layout(std140, set = 1, binding = 0) uniform ModelUniform {
 	float alpha;
 } model_uniforms;
 
+layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
+
+layout(push_constant) uniform PushConstants {
+	float time;
+	uint flags;
+} push;
+
+const uint FLAG_SPECIAL_SAMPLING = 1u;
+
+// Non-trivial sampling of the same texture, driven by time:
+//  1. the first sample uses UV distorted by a travelling wave;
+//  2. the second sample uses UV that are rotated around the center and scaled (pulsing zoom);
+//  3. the two samples are cross-faded back and forth over time;
+//  4. the result is modulated by a color that cycles over time.
+vec3 sampleAlbedo() {
+	if ((push.flags & FLAG_SPECIAL_SAMPLING) == 0u) {
+		return texture(albedo_texture, in_uv).rgb;
+	}
+
+	float t = push.time;
+
+	vec2 wave_uv = in_uv + 0.04 * vec2(sin(in_uv.y * 20.0 + t * 3.0),
+	                                   cos(in_uv.x * 20.0 + t * 3.0));
+	vec3 first = texture(albedo_texture, wave_uv).rgb;
+
+	float angle = t * 0.7;
+	mat2 rotation = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
+	float zoom = 1.5 + 0.5 * sin(t);
+	vec2 rotated_uv = rotation * (in_uv - vec2(0.5)) * zoom + vec2(0.5);
+	vec3 second = texture(albedo_texture, rotated_uv).rgb;
+
+	float blend = 0.5 + 0.5 * sin(t * 1.5);
+	vec3 mixed_color = mix(first, second, blend);
+
+	vec3 modulation = 0.75 + 0.25 * vec3(sin(t), sin(t + 2.094), sin(t + 4.188));
+	return mixed_color * modulation;
+}
+
 vec3 blinnPhong(vec3 normal, vec3 view_direction, vec3 light_direction, vec3 radiance, vec3 base_color) {
 	float n_dot_l = max(dot(normal, light_direction), 0.0);
 
@@ -65,7 +104,8 @@ void main() {
 	vec3 normal = normalize(in_world_normal);
 	vec3 view_direction = normalize(scene_uniforms.camera_position.xyz - in_world_position);
 
-	vec3 base_color = in_color * model_uniforms.tint.rgb * model_uniforms.albedo.rgb;
+	vec3 texel = sampleAlbedo();
+	vec3 base_color = texel * model_uniforms.tint.rgb * model_uniforms.albedo.rgb;
 
 	vec3 color = scene_uniforms.ambient_light.rgb * base_color;
 

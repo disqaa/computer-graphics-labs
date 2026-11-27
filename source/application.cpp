@@ -16,6 +16,15 @@
 
 #include <imgui.h>
 
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 #include "geometry.hpp"
 
 namespace application {
@@ -43,6 +52,17 @@ namespace application {
 			float padding[3];
 		};
 		static_assert(sizeof(ModelUniform) == 128, "ModelUniform must match std140 layout");
+
+		// Push constants: a small block written straight into the command buffer before every draw call.
+		// It controls the non-trivial texture sampling, so the model structure above is not extended.
+		struct PushConstants {
+			float time;
+			uint32_t flags;
+			uint32_t padding[2];
+		};
+		static_assert(sizeof(PushConstants) == 16, "PushConstants must match the push_constant block");
+
+		constexpr uint32_t flag_special_sampling = 1u;
 
 		struct PointLightData {
 			glm::vec4 position;
@@ -93,6 +113,8 @@ namespace application {
 			glm::vec3 tint{ 1.0f, 1.0f, 1.0f };
 			float alpha = 32.0f;
 			bool animated = false;
+			int texture_index = 0;
+			bool special_sampling = false;
 		};
 
 		struct StagingContext {
@@ -104,8 +126,26 @@ namespace application {
 			VkDeviceSize capacity = 0;
 		};
 
+		struct Texture {
+			VkImage image = VK_NULL_HANDLE;
+			VmaAllocation allocation = VK_NULL_HANDLE;
+			VkImageView view = VK_NULL_HANDLE;
+			uint32_t width = 0;
+			uint32_t height = 0;
+		};
+
 		constexpr uint32_t max_objects = 64;
 		constexpr VkDeviceSize staging_buffer_size = 64ull * 1024ull * 1024ull;
+
+		// Albedo is a color texture, so it is stored as sRGB: the GPU converts it to linear on sampling
+		constexpr VkFormat texture_format = VK_FORMAT_R8G8B8A8_SRGB;
+		constexpr const char* texture_paths[] = {
+			"textures/albedo.png",
+			"textures/texture2.png",
+			"textures/texture3.png",
+		};
+		constexpr const char* texture_names[] = { "albedo.png", "texture2.png", "texture3.png" };
+		constexpr uint32_t texture_count = sizeof(texture_paths) / sizeof(texture_paths[0]);
 
 		struct LightBuffer {
 			Buffer buffer;
@@ -125,9 +165,18 @@ namespace application {
 
 		Buffer model_buffer;
 		VkDeviceSize model_uniform_stride = 0;
-		VkDescriptorSet model_descriptor_set = VK_NULL_HANDLE;
 
 		StagingContext staging;
+
+		// A material is a texture together with its own descriptor set (set 1):
+		// binding 0 is the shared dynamic uniform buffer, binding 1 is this texture and the sampler
+		struct Material {
+			Texture texture;
+			VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+		};
+
+		Material materials[texture_count];
+		VkSampler texture_sampler = VK_NULL_HANDLE;
 
 		std::vector<SceneObject> objects;
 		int selected_object = 0;
@@ -387,6 +436,192 @@ namespace application {
 			return true;
 		}
 
+		// Must be called between beginStaging() and endStaging()
+		bool createTexture(const char* path, Texture& texture) {
+			auto& context = graphics::internal::context;
+
+			int width = 0;
+			int height = 0;
+			int channels = 0;
+			stbi_uc* pixels = stbi_load(path, &width, &height, &channels, STBI_rgb_alpha);
+			if (pixels == nullptr) {
+				std::cerr << "Failed to load image " << path << ": " << stbi_failure_reason()
+					<< " (run the app from the project root)\n";
+				return false;
+			}
+
+			texture.width = uint32_t(width);
+			texture.height = uint32_t(height);
+
+			const VkDeviceSize size = VkDeviceSize(width) * VkDeviceSize(height) * 4;
+
+			VkDeviceSize staging_offset = 0;
+			const bool staged = stageData(pixels, size, staging_offset);
+			stbi_image_free(pixels);
+			if (!staged) {
+				return false;
+			}
+
+			const VkImageCreateInfo image_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+				.imageType = VK_IMAGE_TYPE_2D,
+				.format = texture_format,
+				.extent = { texture.width, texture.height, 1 },
+				.mipLevels = 1,
+				.arrayLayers = 1,
+				.samples = VK_SAMPLE_COUNT_1_BIT,
+				.tiling = VK_IMAGE_TILING_OPTIMAL,
+				.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+				.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+				.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			};
+
+			const VmaAllocationCreateInfo allocation_info = {
+				.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+			};
+
+			if (vmaCreateImage(context.allocator, &image_info, &allocation_info,
+				&texture.image, &texture.allocation, nullptr) != VK_SUCCESS) {
+				std::cerr << "Failed to create Vulkan image for " << path << '\n';
+				return false;
+			}
+
+			const VkImageSubresourceRange subresource_range = {
+				.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+				.baseMipLevel = 0,
+				.levelCount = 1,
+				.baseArrayLayer = 0,
+				.layerCount = 1,
+			};
+
+			const VkImageViewCreateInfo view_info = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+				.image = texture.image,
+				.viewType = VK_IMAGE_VIEW_TYPE_2D,
+				.format = texture_format,
+				.subresourceRange = subresource_range,
+			};
+
+			if (vkCreateImageView(context.device, &view_info, nullptr, &texture.view) != VK_SUCCESS) {
+				std::cerr << "Failed to create Vulkan image view for " << path << '\n';
+				return false;
+			}
+
+			// 1. UNDEFINED -> TRANSFER_DST: the image becomes a copy target
+			const VkImageMemoryBarrier to_transfer = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = 0,
+				.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+				.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = texture.image,
+				.subresourceRange = subresource_range,
+			};
+
+			vkCmdPipelineBarrier(staging.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_transfer);
+
+			// 2. Copy the pixels from the staging buffer (RAM) into the image (VRAM)
+			const VkBufferImageCopy copy_region = {
+				.bufferOffset = staging_offset,
+				.bufferRowLength = 0,
+				.bufferImageHeight = 0,
+				.imageSubresource = {
+					.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+					.mipLevel = 0,
+					.baseArrayLayer = 0,
+					.layerCount = 1,
+				},
+				.imageOffset = { 0, 0, 0 },
+				.imageExtent = { texture.width, texture.height, 1 },
+			};
+
+			vkCmdCopyBufferToImage(staging.command_buffer, staging.buffer.handle, texture.image,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
+
+			// 3. TRANSFER_DST -> SHADER_READ_ONLY: the image becomes readable from the fragment shader
+			const VkImageMemoryBarrier to_shader_read = {
+				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+				.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+				.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+				.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.image = texture.image,
+				.subresourceRange = subresource_range,
+			};
+
+			vkCmdPipelineBarrier(staging.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_shader_read);
+
+			return true;
+		}
+
+		void destroyTexture(Texture& texture) {
+			auto& context = graphics::internal::context;
+			if (texture.view != VK_NULL_HANDLE) {
+				vkDestroyImageView(context.device, texture.view, nullptr);
+			}
+			if (texture.image != VK_NULL_HANDLE) {
+				vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+			}
+			texture = {};
+		}
+
+		bool createSampler() {
+			auto& context = graphics::internal::context;
+
+			const VkSamplerCreateInfo sampler_info = {
+				.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+				.magFilter = VK_FILTER_LINEAR,
+				.minFilter = VK_FILTER_LINEAR,
+				.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+				.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+				.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+				.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+				.mipLodBias = 0.0f,
+				.anisotropyEnable = VK_FALSE,
+				.maxAnisotropy = 1.0f,
+				.compareEnable = VK_FALSE,
+				.minLod = 0.0f,
+				.maxLod = 0.0f,
+				.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
+				.unnormalizedCoordinates = VK_FALSE,
+			};
+
+			if (vkCreateSampler(context.device, &sampler_info, nullptr, &texture_sampler) != VK_SUCCESS) {
+				std::cerr << "Failed to create Vulkan sampler\n";
+				return false;
+			}
+
+			return true;
+		}
+
+		void writeImageDescriptor(VkDescriptorSet set, uint32_t binding, VkImageView view, VkSampler sampler) {
+			auto& context = graphics::internal::context;
+
+			const VkDescriptorImageInfo image_info = {
+				.sampler = sampler,
+				.imageView = view,
+				.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+
+			const VkWriteDescriptorSet write = {
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = set,
+				.dstBinding = binding,
+				.dstArrayElement = 0,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.pImageInfo = &image_info,
+			};
+
+			vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+		}
+
 		VkShaderModule loadShader(const char* path) {
 			auto& context = graphics::internal::context;
 
@@ -511,6 +746,12 @@ namespace application {
 					.descriptorCount = 1,
 					.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 				},
+				{
+					.binding = 1,
+					.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+					.descriptorCount = 1,
+					.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				},
 			};
 
 			if (!createDescriptorSetLayout(scene_bindings, sizeof(scene_bindings) / sizeof(scene_bindings[0]),
@@ -527,6 +768,7 @@ namespace application {
 				{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 2 },
 				{.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .descriptorCount = 32 },
 				{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 4 },
+				{.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 32 },
 			};
 
 			const VkDescriptorPoolCreateInfo pool_info = {
@@ -578,13 +820,15 @@ namespace application {
 				.pSetLayouts = &model_set_layout,
 			};
 
-			if (vkAllocateDescriptorSets(context.device, &model_set_info, &model_descriptor_set) != VK_SUCCESS) {
-				std::cerr << "Failed to allocate Vulkan descriptor set for the models\n";
-				return false;
-			}
+			for (Material& material : materials) {
+				if (vkAllocateDescriptorSets(context.device, &model_set_info, &material.descriptor_set) != VK_SUCCESS) {
+					std::cerr << "Failed to allocate Vulkan descriptor set for a material\n";
+					return false;
+				}
 
-			writeBufferDescriptor(model_descriptor_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-				model_buffer, sizeof(ModelUniform));
+				writeBufferDescriptor(material.descriptor_set, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+					model_buffer, sizeof(ModelUniform));
+			}
 
 			if (!ensureLightBuffer(point_light_buffer, 1, sizeof(PointLightData), 1)) return false;
 			if (!ensureLightBuffer(spot_light_buffer, 2, sizeof(SpotLightData), 1)) return false;
@@ -749,10 +993,18 @@ namespace application {
 
 			const VkDescriptorSetLayout set_layouts[] = { scene_set_layout, model_set_layout };
 
+			const VkPushConstantRange push_range = {
+				.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+				.offset = 0,
+				.size = sizeof(PushConstants),
+			};
+
 			const VkPipelineLayoutCreateInfo layout_info = {
 				.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 				.setLayoutCount = sizeof(set_layouts) / sizeof(set_layouts[0]),
 				.pSetLayouts = set_layouts,
+				.pushConstantRangeCount = 1,
+				.pPushConstantRanges = &push_range,
 			};
 
 			bool ok = true;
@@ -853,21 +1105,39 @@ namespace application {
 			return false;
 		}
 
+		for (uint32_t i = 0; i < texture_count; ++i) {
+			if (!createTexture(texture_paths[i], materials[i].texture)) {
+				endStaging();
+				return false;
+			}
+		}
+
 		if (!endStaging()) {
 			return false;
 		}
 
+		if (!createSampler()) {
+			return false;
+		}
+
+		for (Material& material : materials) {
+			writeImageDescriptor(material.descriptor_set, 1, material.texture.view, texture_sampler);
+		}
+
 		SceneObject main_figure;
 		main_figure.animated = true;
+		main_figure.special_sampling = true;
 
 		SceneObject left_figure;
 		left_figure.position = glm::vec3(-3.0f, 0.0f, 0.0f);
 		left_figure.rotation_degrees = glm::vec3(-20.0f, 60.0f, 10.0f);
+		left_figure.texture_index = 1;
 
 		SceneObject right_figure;
 		right_figure.position = glm::vec3(3.0f, 0.0f, 0.0f);
 		right_figure.rotation_degrees = glm::vec3(30.0f, -40.0f, 0.0f);
 		right_figure.scale = glm::vec3(0.8f, 0.8f, 0.8f);
+		right_figure.texture_index = 2;
 
 		objects = { main_figure, left_figure, right_figure };
 
@@ -884,6 +1154,11 @@ namespace application {
 		vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
 		vkDestroyDescriptorSetLayout(context.device, model_set_layout, nullptr);
 		vkDestroyDescriptorSetLayout(context.device, scene_set_layout, nullptr);
+
+		vkDestroySampler(context.device, texture_sampler, nullptr);
+		for (Material& material : materials) {
+			destroyTexture(material.texture);
+		}
 
 		destroyBuffer(spot_light_buffer.buffer);
 		destroyBuffer(point_light_buffer.buffer);
@@ -1009,6 +1284,8 @@ namespace application {
 		SceneObject& object = objects[size_t(selected_object)];
 
 		if (ImGui::CollapsingHeader("Material (selected object)", ImGuiTreeNodeFlags_DefaultOpen)) {
+			ImGui::Combo("Texture", &object.texture_index, texture_names, int(texture_count));
+			ImGui::Checkbox("Non-trivial sampling (animated by time)", &object.special_sampling);
 			ImGui::ColorEdit3("Albedo", &object.albedo.x);
 			ImGui::ColorEdit3("Specular color", &object.specular.x);
 			ImGui::SliderFloat("Alpha (shininess)", &object.alpha, 1.0f, 256.0f);
@@ -1163,8 +1440,18 @@ namespace application {
 
 		for (size_t i = 0; i < objects.size(); ++i) {
 			const uint32_t dynamic_offset = uint32_t(VkDeviceSize(i) * model_uniform_stride);
+			const int texture_index = std::clamp(objects[i].texture_index, 0, int(texture_count) - 1);
+			const VkDescriptorSet material_set = materials[texture_index].descriptor_set;
 			vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-				1, 1, &model_descriptor_set, 1, &dynamic_offset);
+				1, 1, &material_set, 1, &dynamic_offset);
+
+			const PushConstants push = {
+				.time = animation_time,
+				.flags = objects[i].special_sampling ? flag_special_sampling : 0u,
+				.padding = { 0, 0 },
+			};
+			vkCmdPushConstants(fd.command_buffer, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof(push), &push);
 			vkCmdDrawIndexed(fd.command_buffer, figure_mesh.index_count, 1, 0, 0, 0);
 		}
 
