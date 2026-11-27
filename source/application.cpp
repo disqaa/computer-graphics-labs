@@ -53,8 +53,6 @@ namespace application {
 		};
 		static_assert(sizeof(ModelUniform) == 128, "ModelUniform must match std140 layout");
 
-		// Push constants: a small block written straight into the command buffer before every draw call.
-		// It controls the non-trivial texture sampling, so the model structure above is not extended.
 		struct PushConstants {
 			float time;
 			uint32_t flags;
@@ -137,7 +135,6 @@ namespace application {
 		constexpr uint32_t max_objects = 64;
 		constexpr VkDeviceSize staging_buffer_size = 64ull * 1024ull * 1024ull;
 
-		// Albedo is a color texture, so it is stored as sRGB: the GPU converts it to linear on sampling
 		constexpr VkFormat texture_format = VK_FORMAT_R8G8B8A8_SRGB;
 		constexpr const char* texture_paths[] = {
 			"textures/albedo.png",
@@ -168,8 +165,6 @@ namespace application {
 
 		StagingContext staging;
 
-		// A material is a texture together with its own descriptor set (set 1):
-		// binding 0 is the shared dynamic uniform buffer, binding 1 is this texture and the sampler
 		struct Material {
 			Texture texture;
 			VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
@@ -436,7 +431,6 @@ namespace application {
 			return true;
 		}
 
-		// Must be called between beginStaging() and endStaging()
 		bool createTexture(const char* path, Texture& texture) {
 			auto& context = graphics::internal::context;
 
@@ -507,7 +501,6 @@ namespace application {
 				return false;
 			}
 
-			// 1. UNDEFINED -> TRANSFER_DST: the image becomes a copy target
 			const VkImageMemoryBarrier to_transfer = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 				.srcAccessMask = 0,
@@ -523,7 +516,6 @@ namespace application {
 			vkCmdPipelineBarrier(staging.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_transfer);
 
-			// 2. Copy the pixels from the staging buffer (RAM) into the image (VRAM)
 			const VkBufferImageCopy copy_region = {
 				.bufferOffset = staging_offset,
 				.bufferRowLength = 0,
@@ -541,7 +533,6 @@ namespace application {
 			vkCmdCopyBufferToImage(staging.command_buffer, staging.buffer.handle, texture.image,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
 
-			// 3. TRANSFER_DST -> SHADER_READ_ONLY: the image becomes readable from the fragment shader
 			const VkImageMemoryBarrier to_shader_read = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 				.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
