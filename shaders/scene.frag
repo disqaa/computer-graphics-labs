@@ -4,6 +4,7 @@ layout(location = 0) in vec3 in_world_position;
 layout(location = 1) in vec3 in_world_normal;
 layout(location = 2) in vec3 in_color;
 layout(location = 3) in vec2 in_uv;
+layout(location = 4) in vec4 in_shadow_position;
 
 layout(location = 0) out vec4 out_color;
 
@@ -21,6 +22,7 @@ struct SpotLight {
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 	mat4 view_projection;
+	mat4 shadow_projection;
 	vec4 camera_position;
 	vec4 directional_light_direction;
 	vec4 directional_light_color;
@@ -46,6 +48,9 @@ layout(std140, set = 1, binding = 0) uniform ModelUniform {
 } model_uniforms;
 
 layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
+
+// Shadow map: depth texture + sampler with depth comparison (set 0, binding 3)
+layout(set = 0, binding = 3) uniform sampler2DShadow shadow_texture;
 
 layout(push_constant) uniform PushConstants {
 	float time;
@@ -83,6 +88,20 @@ vec3 sampleAlbedo() {
 	return mixed_color * modulation;
 }
 
+// 1.0 - the point is lit, 0.0 - the point is in the shadow of the sun
+float shadowFactor() {
+	// in_shadow_position is not divided by w yet; x and y are in [-1, 1], z is already in [0, 1]
+	vec3 projected = in_shadow_position.xyz / in_shadow_position.w;
+	vec3 shadow_position = vec3(projected.xy * 0.5 + 0.5, projected.z);
+
+	// Beyond the far plane of the sun there is nothing that could cast a shadow
+	if (shadow_position.z > 1.0) {
+		return 1.0;
+	}
+
+	return texture(shadow_texture, shadow_position);
+}
+
 vec3 blinnPhong(vec3 normal, vec3 view_direction, vec3 light_direction, vec3 radiance, vec3 base_color) {
 	float n_dot_l = max(dot(normal, light_direction), 0.0);
 
@@ -110,8 +129,8 @@ void main() {
 	vec3 color = scene_uniforms.ambient_light.rgb * base_color;
 
 	vec3 to_directional_light = normalize(-scene_uniforms.directional_light_direction.xyz);
-	color += blinnPhong(normal, view_direction, to_directional_light,
-	                    scene_uniforms.directional_light_color.rgb, base_color);
+	color += shadowFactor() * blinnPhong(normal, view_direction, to_directional_light,
+	                                     scene_uniforms.directional_light_color.rgb, base_color);
 
 	for (uint i = 0u; i < scene_uniforms.point_light_count; ++i) {
 		PointLight light = point_lights[i];
